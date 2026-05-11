@@ -1,0 +1,121 @@
+name: Nginx
+
+on:
+  workflow_call:
+    secrets:
+      SERVER_KEY_SSH:
+        required: true
+      SERVER_HOST:
+        required: true
+      SERVER_USER:
+        required: true
+      CLOUDFLARE_ORIGIN_CERT:
+        required: true
+      CLOUDFLARE_ORIGIN_KEY:
+        required: true
+
+# To deploy to a different domain:
+# 1. Replace every occurrence of the domain in the nginx config below.
+# 2. Rename the cert file variables to match your domain.
+
+jobs:
+  nginx:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Nginx
+        env:
+          SSH_KEY: ${{ secrets.SERVER_KEY_SSH }}
+          HOST: ${{ secrets.SERVER_HOST }}
+          USER: ${{ secrets.SERVER_USER }}
+          CF_CERT: ${{ secrets.CLOUDFLARE_ORIGIN_CERT }}
+          CF_KEY: ${{ secrets.CLOUDFLARE_ORIGIN_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          echo "$SSH_KEY" | base64 -d > ~/.ssh/id_rsa
+          chmod 600 ~/.ssh/id_rsa
+          ssh-keyscan -H $HOST >> ~/.ssh/known_hosts
+
+          SSH_CMD="ssh -i ~/.ssh/id_rsa $USER@$HOST"
+
+          $SSH_CMD << 'ENDSSH'
+            set -e
+            if ! command -v nginx &> /dev/null; then
+              sudo apt update
+              sudo apt install -y nginx
+              sudo systemctl enable nginx
+            fi
+          ENDSSH
+
+          $SSH_CMD "sudo mkdir -p /etc/ssl/cloudflare"
+
+          echo "$CF_CERT" > /tmp/danigomez.dev.pem
+          echo "$CF_KEY" > /tmp/danigomez.dev.key
+
+          SERVER_HASHES=$($SSH_CMD "
+            CERT_H=''; KEY_H='';
+            [ -f /etc/ssl/cloudflare/danigomez.dev.pem ] && CERT_H=\$(sudo sha256sum /etc/ssl/cloudflare/danigomez.dev.pem | awk '{print \$1}');
+            [ -f /etc/ssl/cloudflare/danigomez.dev.key ] && KEY_H=\$(sudo sha256sum /etc/ssl/cloudflare/danigomez.dev.key | awk '{print \$1}');
+            echo \"\${CERT_H}:\${KEY_H}\"
+          ")
+
+          LOCAL_CERT_HASH=$(sha256sum /tmp/danigomez.dev.pem | awk '{print $1}')
+          LOCAL_KEY_HASH=$(sha256sum /tmp/danigomez.dev.key | awk '{print $1}')
+          LOCAL_HASHES="${LOCAL_CERT_HASH}:${LOCAL_KEY_HASH}"
+
+          if [ "$SERVER_HASHES" != "$LOCAL_HASHES" ]; then
+            echo "Certificates changed, updating..."
+            cat /tmp/danigomez.dev.pem | $SSH_CMD "sudo tee /etc/ssl/cloudflare/danigomez.dev.pem > /dev/null"
+            cat /tmp/danigomez.dev.key | $SSH_CMD "sudo tee /etc/ssl/cloudflare/danigomez.dev.key > /dev/null"
+            $SSH_CMD "sudo chmod 644 /etc/ssl/cloudflare/danigomez.dev.pem && sudo chmod 600 /etc/ssl/cloudflare/danigomez.dev.key"
+          else
+            echo "Certificates unchanged"
+          fi
+          rm -f /tmp/danigomez.dev.pem /tmp/danigomez.dev.key
+
+          cat > /tmp/nginx_twilio.conf << 'EOF'
+          limit_req_zone $binary_remote_addr zone=mcp_twilio:10m rate=30r/m;
+
+          server {
+              listen 80;
+              server_name twilio-mcp.danigomez.dev;
+              return 301 https://$host$request_uri;
+          }
+
+          server {
+              listen 443 ssl;
+              server_name twilio-mcp.danigomez.dev;
+
+              ssl_certificate /etc/ssl/cloudflare/danigomez.dev.pem;
+              ssl_certificate_key /etc/ssl/cloudflare/danigomez.dev.key;
+              ssl_protocols TLSv1.2 TLSv1.3;
+              ssl_ciphers HIGH:!aNULL:!MD5;
+
+              location / {
+                  limit_req zone=mcp_twilio burst=10 nodelay;
+                  limit_req_status 429;
+
+                  proxy_pass http://127.0.0.1:7780;
+                  proxy_http_version 1.1;
+                  proxy_set_header Upgrade $http_upgrade;
+                  proxy_set_header Connection 'upgrade';
+                  proxy_set_header Host $host;
+                  proxy_set_header X-Real-IP $remote_addr;
+                  proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+                  proxy_set_header X-Forwarded-Proto $scheme;
+                  proxy_cache_bypass $http_upgrade;
+                  proxy_buffering off;
+                  proxy_read_timeout 300s;
+              }
+          }
+          EOF
+
+          cat /tmp/nginx_twilio.conf | $SSH_CMD "sudo tee /etc/nginx/sites-available/mcp-twilio > /dev/null"
+          rm -f /tmp/nginx_twilio.conf
+
+          $SSH_CMD << 'ENDSSH'
+            set -e
+            sudo ln -sf /etc/nginx/sites-available/mcp-twilio /etc/nginx/sites-enabled/
+            sudo nginx -t
+            sudo systemctl reload nginx
+            echo "Nginx configured successfully"
+          ENDSSH
